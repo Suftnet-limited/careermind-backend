@@ -57,12 +57,15 @@ async def create_checkout(
     if not amount_pence:
         raise HTTPException(400, INVALID_DURATION)
 
-    # Verify interview belongs to user and is in setup state
+    # Serialize checkout creation for the same interview so concurrent retries
+    # can see and reuse the session created by the first request.
     result = await db.execute(
-        select(InterviewSession).where(
+        select(InterviewSession)
+        .where(
             InterviewSession.id == parse_uuid(req.interview_id),
             InterviewSession.user_id == user.id,
         )
+        .with_for_update()
     )
     interview = result.scalar_one_or_none()
     if not interview:
@@ -72,50 +75,86 @@ async def create_checkout(
     if interview.paid:
         raise HTTPException(400, "Interview already paid")
 
-    amount_pounds = price_display(amount_pence)
+    if req.duration_minutes != interview.duration_minutes:
+        raise HTTPException(400, "Checkout duration does not match the interview")
 
     if not settings.stripe_secret_key:
         raise HTTPException(503, "Payment system not configured")
 
-    stripe.api_key = settings.stripe_secret_key
+    success_url = f"{settings.frontend_url}/payment-success?id={interview.id}"
+    try:
+        if interview.stripe_session_id:
+            existing = await asyncio.to_thread(
+                stripe.checkout.Session.retrieve,
+                interview.stripe_session_id,
+                api_key=settings.stripe_secret_key,
+            )
+            if apply_paid_checkout(interview, existing):
+                await db.commit()
+                return checkout_response(success_url, interview.amount_pence, interview.duration_minutes)
 
-    checkout = stripe.checkout.Session.create(
-        payment_method_types=["card"],
-        line_items=[{
-            "price_data": {
-                "currency":     "gbp",
-                "unit_amount":  amount_pence,
-                "product_data": {
-                    "name":        f"Interquis — {req.duration_minutes} minute interview",
-                    "description": f"{req.duration_minutes} minutes · {interview.role} · {interview.level}",
+            if existing.status == "open" and existing.url:
+                metadata = existing.metadata or {}
+                existing_amount = existing.amount_total
+                if (
+                    metadata.get("interview_id") != str(interview.id)
+                    or metadata.get("duration_minutes") != str(interview.duration_minutes)
+                    or existing.currency != "gbp"
+                    or not isinstance(existing_amount, int)
+                    or existing_amount <= 0
+                ):
+                    raise HTTPException(409, "The existing checkout does not match this interview")
+                return checkout_response(existing.url, existing_amount, interview.duration_minutes)
+
+            if existing.status != "expired":
+                raise HTTPException(409, "Payment is pending verification. Check your dashboard before retrying.")
+
+        checkout = await asyncio.to_thread(
+            stripe.checkout.Session.create,
+            api_key=settings.stripe_secret_key,
+            payment_method_types=["card"],
+            line_items=[{
+                "price_data": {
+                    "currency":     "gbp",
+                    "unit_amount":  amount_pence,
+                    "product_data": {
+                        "name":        f"Interquis — {req.duration_minutes} minute interview",
+                        "description": f"{req.duration_minutes} minutes · {interview.role} · {interview.level}",
+                    },
                 },
+                "quantity": 1,
+            }],
+            mode="payment",
+            success_url=success_url,
+            cancel_url=f"{settings.frontend_url}/preview?id={interview.id}&payment=cancelled",
+            metadata={
+                "interview_id":     str(interview.id),
+                "user_id":          str(user.id),
+                "duration_minutes": str(req.duration_minutes),
+                "amount_pence":     str(amount_pence),
+                # Evidence of the cancellation-right waiver, kept on the Stripe session
+                "consent_immediate_start_at": datetime.now(timezone.utc).isoformat(),
             },
-            "quantity": 1,
-        }],
-        mode="payment",
-        success_url=f"{settings.frontend_url}/payment-success?id={req.interview_id}",
-        cancel_url=f"{settings.frontend_url}/preview?id={req.interview_id}&payment=cancelled",
-        metadata={
-            "interview_id":     req.interview_id,
-            "user_id":          str(user.id),
-            "duration_minutes": str(req.duration_minutes),
-            "amount_pence":     str(amount_pence),
-            # Evidence of the cancellation-right waiver, kept on the Stripe session
-            "consent_immediate_start_at": datetime.now(timezone.utc).isoformat(),
-        },
-        customer_email=user.email,
-    )
+            customer_email=user.email,
+        )
+    except stripe.StripeError as error:
+        logger.warning("Stripe checkout request failed for interview %s (%s)", interview.id, type(error).__name__)
+        raise HTTPException(503, "Checkout is temporarily unavailable. Please try again.") from error
 
     # Save stripe session id on interview
     interview.stripe_session_id = checkout.id
     interview.amount_pence      = amount_pence
     await db.commit()
 
+    return checkout_response(checkout.url, amount_pence, req.duration_minutes)
+
+
+def checkout_response(url: str, amount_pence: int, duration_minutes: int) -> dict:
     return {
-        "checkout_url":     checkout.url,
-        "amount_pence":     amount_pence,
-        "amount_display":   amount_pounds,
-        "duration_minutes": req.duration_minutes,
+        "checkout_url": url,
+        "amount_pence": amount_pence,
+        "amount_display": price_display(amount_pence),
+        "duration_minutes": duration_minutes,
     }
 
 
