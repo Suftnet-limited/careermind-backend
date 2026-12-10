@@ -15,8 +15,10 @@ PAGE_LIMIT_MAX = 100
 REVENUE_DAYS = 30
 DURATION_TIERS = [(minutes, f"{minutes} min — {price_display(pence)}") for minutes, pence in PRICES.items()]
 
-# A paid, non-free interview is one sale
-SOLD = and_(InterviewSession.paid == True, InterviewSession.is_free == False)  # noqa: E712
+PAID_INTERVIEW = and_(InterviewSession.paid.is_(True), InterviewSession.is_free.is_(False))
+# Stripe embeds the mode in the Checkout Session ID. Exclude test and
+# unclassified historical records from financial reporting.
+LIVE_SALE = and_(PAID_INTERVIEW, InterviewSession.stripe_session_id.startswith("cs_live_", autoescape=True))
 COMPLETED = InterviewSession.status == InterviewStatus.completed
 
 
@@ -45,16 +47,16 @@ async def get_overview(
     )
 
     revenue_this_month = (await db.scalar(
-        select(func.sum(InterviewSession.amount_pence)).where(SOLD, InterviewSession.created_at >= month_start)
+        select(func.sum(InterviewSession.amount_pence)).where(LIVE_SALE, InterviewSession.created_at >= month_start)
     ) or 0) / 100
-    revenue_total = (await db.scalar(select(func.sum(InterviewSession.amount_pence)).where(SOLD)) or 0) / 100
+    revenue_total = (await db.scalar(select(func.sum(InterviewSession.amount_pence)).where(LIVE_SALE)) or 0) / 100
 
     avg_score = await db.scalar(
         select(func.avg(InterviewSession.overall_score)).where(InterviewSession.overall_score.isnot(None))
     )
 
     free_count = await db.scalar(select(func.count(InterviewSession.id)).where(InterviewSession.is_free == True))  # noqa: E712
-    paid_count = await db.scalar(select(func.count(InterviewSession.id)).where(SOLD))
+    paid_count = await db.scalar(select(func.count(InterviewSession.id)).where(PAID_INTERVIEW))
 
     roles = await db.execute(
         select(InterviewSession.role, func.count(InterviewSession.id).label("count"))
@@ -245,7 +247,7 @@ async def get_revenue(
     day = cast(func.timezone("UTC", InterviewSession.created_at), Date)
     rows = await db.execute(
         select(day.label("day"), func.sum(InterviewSession.amount_pence), func.count(InterviewSession.id))
-        .where(SOLD, InterviewSession.created_at >= first_day)
+        .where(LIVE_SALE, InterviewSession.created_at >= first_day)
         .group_by("day")
     )
     by_day = {d: (pence or 0, count) for d, pence, count in rows.all()}
@@ -257,7 +259,7 @@ async def get_revenue(
 
     tier_rows = await db.execute(
         select(InterviewSession.duration_minutes, func.count(InterviewSession.id))
-        .where(SOLD)
+        .where(LIVE_SALE)
         .group_by(InterviewSession.duration_minutes)
     )
     tier_counts = dict(tier_rows.all())
